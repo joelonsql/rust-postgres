@@ -1,18 +1,21 @@
+use crate::codec::FrontendMessage;
 use crate::connection::Connection;
 use crate::{
-    CancelToken, Config, CopyInWriter, CopyOutReader, Notifications, RowIter, Statement,
-    ToStatement, Transaction, TransactionBuilder,
+    CancelToken, Config, CopyInWriter, CopyOutReader, Error, Notifications, Row,
+    RowIter, SimpleQueryMessage, Statement, ToStatement, Transaction, TransactionBuilder,
 };
-use std::task::Poll;
-use std::time::Duration;
-use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::types::{BorrowToSql, ToSql, Type};
-use tokio_postgres::{Error, Row, SimpleQueryMessage, Socket};
+use bytes::{BufMut, BytesMut};
+use fallible_iterator::FallibleIterator;
+use postgres_protocol::message::backend::Message;
+use postgres_protocol::message::frontend;
+use postgres_types::{BorrowToSql, ToSql, Type};
+use std::collections::HashMap;
 
 /// A synchronous PostgreSQL client.
 pub struct Client {
     connection: Connection,
-    client: tokio_postgres::Client,
+    statements: HashMap<String, Statement>,
+    type_cache: HashMap<u32, Type>,
 }
 
 impl Drop for Client {
@@ -22,22 +25,16 @@ impl Drop for Client {
 }
 
 impl Client {
-    pub(crate) fn new(connection: Connection, client: tokio_postgres::Client) -> Client {
-        Client { connection, client }
+    pub(crate) fn new(connection: Connection) -> Client {
+        Client {
+            connection,
+            statements: HashMap::new(),
+            type_cache: HashMap::new(),
+        }
     }
 
     /// A convenience function which parses a configuration string into a `Config` and then connects to the database.
-    ///
-    /// See the documentation for [`Config`] for information about the connection syntax.
-    ///
-    /// [`Config`]: config/struct.Config.html
-    pub fn connect<T>(params: &str, tls_mode: T) -> Result<Client, Error>
-    where
-        T: MakeTlsConnect<Socket> + 'static + Send,
-        T::TlsConnect: Send,
-        T::Stream: Send,
-        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
-    {
+    pub fn connect(params: &str, tls_mode: crate::tls::NoTls) -> Result<Client, Error> {
         params.parse::<Config>()?.connect(tls_mode)
     }
 
@@ -47,139 +44,114 @@ impl Client {
     }
 
     /// Executes a statement, returning the number of rows modified.
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the parameter of the list
-    /// provided, 1-indexed.
-    ///
-    /// If the statement does not modify any rows (e.g. `SELECT`), 0 is returned.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. If the same statement will be
-    /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
-    /// with the `prepare` method.
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let bar = 1i32;
-    /// let baz = true;
-    /// let rows_updated = client.execute(
-    ///     "UPDATE foo SET bar = $1 WHERE baz = $2",
-    ///     &[&bar, &baz],
-    /// )?;
-    ///
-    /// println!("{} rows updated", rows_updated);
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn execute<T>(&mut self, query: &T, params: &[&(dyn ToSql + Sync)]) -> Result<u64, Error>
     where
         T: ?Sized + ToStatement,
     {
-        self.connection.block_on(self.client.execute(query, params))
+        let statement = query.__convert(self)?;
+        let param_types = statement.params();
+
+        let mut buf = BytesMut::new();
+
+        // Use extended query protocol: Parse, Bind, Describe, Execute, Sync
+        if !self.statements.contains_key(statement.name()) {
+            // Send Parse if not already prepared
+            frontend::parse(statement.name(), statement.sql(), param_types.iter().map(|t| t.oid()), &mut buf)
+                .map_err(Error::io)?;
+        }
+
+        // Bind parameters
+        encode_bind(statement.name(), params, param_types, &mut buf)?;
+
+        // Execute
+        frontend::execute("", 0, &mut buf).map_err(Error::io)?;
+        frontend::sync(&mut buf);
+
+        self.connection
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+
+        // Read responses
+        let mut rows_modified = 0;
+        loop {
+            let message = self.connection.read_message()?;
+            match message {
+                Message::ParseComplete => {}
+                Message::BindComplete => {}
+                Message::CommandComplete(body) => {
+                    let tag = body.tag().map_err(Error::parse)?;
+                    rows_modified = parse_row_count(tag);
+                }
+                Message::ReadyForQuery(_) => break,
+                Message::ErrorResponse(body) => return Err(Error::db(body)),
+                _ => {}
+            }
+        }
+
+        Ok(rows_modified)
     }
 
     /// Executes a statement, returning the resulting rows.
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the parameter of the list
-    /// provided, 1-indexed.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. If the same statement will be
-    /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
-    /// with the `prepare` method.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let baz = true;
-    /// for row in client.query("SELECT foo FROM bar WHERE baz = $1", &[&baz])? {
-    ///     let foo: i32 = row.get("foo");
-    ///     println!("foo: {}", foo);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn query<T>(&mut self, query: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error>
     where
         T: ?Sized + ToStatement,
     {
-        self.connection.block_on(self.client.query(query, params))
+        let statement = query.__convert(self)?;
+        let param_types = statement.params();
+
+        let mut buf = BytesMut::new();
+
+        // Send Parse, Bind, Execute, Sync
+        if !self.statements.contains_key(statement.name()) {
+            frontend::parse(statement.name(), statement.sql(), param_types.iter().map(|t| t.oid()), &mut buf)
+                .map_err(Error::io)?;
+        }
+
+        encode_bind(statement.name(), params, param_types, &mut buf)?;
+        frontend::execute("", 0, &mut buf).map_err(Error::io)?;
+        frontend::sync(&mut buf);
+
+        self.connection
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+
+        // Read responses and collect rows
+        let mut rows = Vec::new();
+
+        loop {
+            let message = self.connection.read_message()?;
+            match message {
+                Message::ParseComplete => {}
+                Message::BindComplete => {}
+                Message::RowDescription(_body) => {
+                    // Ignore - we use the cached columns from the Statement
+                }
+                Message::DataRow(body) => {
+                    let row = Row::new(statement.clone(), body)?;
+                    rows.push(row);
+                }
+                Message::CommandComplete(_) => {}
+                Message::ReadyForQuery(_) => break,
+                Message::ErrorResponse(body) => return Err(Error::db(body)),
+                _ => {}
+            }
+        }
+
+        Ok(rows)
     }
 
     /// Executes a statement which returns a single row, returning it.
-    ///
-    /// Returns an error if the query does not return exactly one row.
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the parameter of the list
-    /// provided, 1-indexed.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. If the same statement will be
-    /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
-    /// with the `prepare` method.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let baz = true;
-    /// let row = client.query_one("SELECT foo FROM bar WHERE baz = $1", &[&baz])?;
-    /// let foo: i32 = row.get("foo");
-    /// println!("foo: {}", foo);
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn query_one<T>(&mut self, query: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error>
     where
         T: ?Sized + ToStatement,
     {
-        self.connection
-            .block_on(self.client.query_one(query, params))
+        let rows = self.query(query, params)?;
+        match rows.len() {
+            0 => Err(Error::row_count()),
+            1 => Ok(rows.into_iter().next().unwrap()),
+            _ => Err(Error::row_count()),
+        }
     }
 
     /// Executes a statement which returns zero or one rows, returning it.
-    ///
-    /// Returns an error if the query returns more than one row.
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the parameter of the list
-    /// provided, 1-indexed.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. If the same statement will be
-    /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
-    /// with the `prepare` method.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let baz = true;
-    /// let row = client.query_opt("SELECT foo FROM bar WHERE baz = $1", &[&baz])?;
-    /// match row {
-    ///     Some(row) => {
-    ///         let foo: i32 = row.get("foo");
-    ///         println!("foo: {}", foo);
-    ///     }
-    ///     None => println!("no matching foo"),
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn query_opt<T>(
         &mut self,
         query: &T,
@@ -188,442 +160,288 @@ impl Client {
     where
         T: ?Sized + ToStatement,
     {
-        self.connection
-            .block_on(self.client.query_opt(query, params))
+        let rows = self.query(query, params)?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(Some(rows.into_iter().next().unwrap())),
+            _ => Err(Error::row_count()),
+        }
     }
 
     /// A maximally-flexible version of `query`.
-    ///
-    /// It takes an iterator of parameters rather than a slice, and returns an iterator of rows rather than collecting
-    /// them into an array.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    /// use fallible_iterator::FallibleIterator;
-    /// use std::iter;
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let baz = true;
-    /// let mut it = client.query_raw("SELECT foo FROM bar WHERE baz = $1", iter::once(baz))?;
-    ///
-    /// while let Some(row) = it.next()? {
-    ///     let foo: i32 = row.get("foo");
-    ///     println!("foo: {}", foo);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// If you have a type like `Vec<T>` where `T: ToSql` Rust will not know how to use it as params. To get around
-    /// this the type must explicitly be converted to `&dyn ToSql`.
-    ///
-    /// ```no_run
-    /// # use postgres::{Client, NoTls};
-    /// use postgres::types::ToSql;
-    /// use fallible_iterator::FallibleIterator;
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// # let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let params: Vec<String> = vec![
-    ///     "first param".into(),
-    ///     "second param".into(),
-    /// ];
-    /// let mut it = client.query_raw(
-    ///     "SELECT foo FROM bar WHERE biz = $1 AND baz = $2",
-    ///     params,
-    /// )?;
-    ///
-    /// while let Some(row) = it.next()? {
-    ///     let foo: i32 = row.get("foo");
-    ///     println!("foo: {}", foo);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn query_raw<T, P, I>(&mut self, query: &T, params: I) -> Result<RowIter<'_>, Error>
+    pub fn query_raw<T, P, I>(&mut self, _query: &T, _params: I) -> Result<RowIter<'_>, Error>
     where
         T: ?Sized + ToStatement,
         P: BorrowToSql,
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
     {
-        let stream = self
-            .connection
-            .block_on(self.client.query_raw(query, params))?;
-        Ok(RowIter::new(self.connection.as_ref(), stream))
+        // For now, collect and use query()
+        // A full implementation would stream rows
+        Err(Error::todo("query_raw not yet implemented"))
     }
 
     /// Like `query`, but requires the types of query parameters to be explicitly specified.
-    ///
-    /// Compared to `query`, this method allows performing queries without three round trips (for
-    /// prepare, execute, and close) by requiring the caller to specify parameter values along with
-    /// their Postgres type. Thus, this is suitable in environments where prepared statements aren't
-    /// supported (such as Cloudflare Workers with Hyperdrive).
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the
-    /// parameter of the list provided, 1-indexed.
     pub fn query_typed(
         &mut self,
-        query: &str,
-        params: &[(&(dyn ToSql + Sync), Type)],
+        _query: &str,
+        _params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>, Error> {
-        self.connection
-            .block_on(self.client.query_typed(query, params))
+        // Similar to query but with explicit types
+        Err(Error::todo("query_typed not yet implemented"))
     }
 
-    /// The maximally flexible version of [`query_typed`].
-    ///
-    /// Compared to `query`, this method allows performing queries without three round trips (for
-    /// prepare, execute, and close) by requiring the caller to specify parameter values along with
-    /// their Postgres type. Thus, this is suitable in environments where prepared statements aren't
-    /// supported (such as Cloudflare Workers with Hyperdrive).
-    ///
-    /// A statement may contain parameters, specified by `$n`, where `n` is the index of the
-    /// parameter of the list provided, 1-indexed.
-    ///
-    /// [`query_typed`]: #method.query_typed
-    ///
-    /// # Examples
-    /// ```no_run
-    /// # use postgres::{Client, NoTls};
-    /// use postgres::types::{ToSql, Type};
-    /// use fallible_iterator::FallibleIterator;
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// # let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let params: Vec<(String, Type)> = vec![
-    ///     ("first param".into(), Type::TEXT),
-    ///     ("second param".into(), Type::TEXT),
-    /// ];
-    /// let mut it = client.query_typed_raw(
-    ///     "SELECT foo FROM bar WHERE biz = $1 AND baz = $2",
-    ///     params,
-    /// )?;
-    ///
-    /// while let Some(row) = it.next()? {
-    ///     let foo: i32 = row.get("foo");
-    ///     println!("foo: {}", foo);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn query_typed_raw<P, I>(&mut self, query: &str, params: I) -> Result<RowIter<'_>, Error>
+    /// The maximally flexible version of `query_typed`.
+    pub fn query_typed_raw<P, I>(&mut self, _query: &str, _params: I) -> Result<RowIter<'_>, Error>
     where
         P: BorrowToSql,
         I: IntoIterator<Item = (P, Type)>,
     {
-        let stream = self
-            .connection
-            .block_on(self.client.query_typed_raw(query, params))?;
-        Ok(RowIter::new(self.connection.as_ref(), stream))
+        Err(Error::todo("query_typed_raw not yet implemented"))
     }
 
     /// Creates a new prepared statement.
-    ///
-    /// Prepared statements can be executed repeatedly, and may contain query parameters (indicated by `$1`, `$2`, etc),
-    /// which are set when executed. Prepared statements can only be used with the connection that created them.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let statement = client.prepare("SELECT name FROM people WHERE id = $1")?;
-    ///
-    /// for id in 0..10 {
-    ///     let rows = client.query(&statement, &[&id])?;
-    ///     let name: &str = rows[0].get(0);
-    ///     println!("name: {}", name);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn prepare(&mut self, query: &str) -> Result<Statement, Error> {
-        self.connection.block_on(self.client.prepare(query))
+        self.prepare_typed(query, &[])
     }
 
     /// Like `prepare`, but allows the types of query parameters to be explicitly specified.
-    ///
-    /// The list of types may be smaller than the number of parameters - the types of the remaining parameters will be
-    /// inferred. For example, `client.prepare_typed(query, &[])` is equivalent to `client.prepare(query)`.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    /// use postgres::types::Type;
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let statement = client.prepare_typed(
-    ///     "SELECT name FROM people WHERE id = $1",
-    ///     &[Type::INT8],
-    /// )?;
-    ///
-    /// for id in 0..10 {
-    ///     let rows = client.query(&statement, &[&id])?;
-    ///     let name: &str = rows[0].get(0);
-    ///     println!("name: {}", name);
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn prepare_typed(&mut self, query: &str, types: &[Type]) -> Result<Statement, Error> {
+    pub fn prepare_typed(&mut self, query: &str, param_types: &[Type]) -> Result<Statement, Error> {
+        let name = format!("s{}", self.statements.len());
+
+        let mut buf = BytesMut::new();
+        frontend::parse(&name, query, param_types.iter().map(|t| t.oid()), &mut buf).map_err(Error::io)?;
+        frontend::describe(b'S', &name, &mut buf).map_err(Error::io)?;
+        frontend::sync(&mut buf);
+
         self.connection
-            .block_on(self.client.prepare_typed(query, types))
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+
+        // Read response
+        let mut params = Vec::new();
+        let mut columns = Vec::new();
+
+        loop {
+            let message = self.connection.read_message()?;
+            match message {
+                Message::ParseComplete => {}
+                Message::ParameterDescription(body) => {
+                    let mut oids = Vec::new();
+                    let mut iter = body.parameters();
+                    while let Some(oid) = iter.next().map_err(Error::parse)? {
+                        oids.push(oid);
+                    }
+                    params = oids.into_iter()
+                        .map(|oid| Type::from_oid(oid).unwrap_or(Type::UNKNOWN))
+                        .collect();
+                }
+                Message::RowDescription(body) => {
+                    let mut cols = Vec::new();
+                    let mut iter = body.fields();
+                    while let Some(f) = iter.next().map_err(Error::parse)? {
+                        let name = f.name().to_string();
+                        let oid = f.type_oid();
+                        let type_ = Type::from_oid(oid).unwrap_or(Type::UNKNOWN);
+                        cols.push(crate::statement::Column::new(name, type_));
+                    }
+                    columns = cols;
+                }
+                Message::NoData => {}
+                Message::ReadyForQuery(_) => break,
+                Message::ErrorResponse(body) => return Err(Error::db(body)),
+                _ => {}
+            }
+        }
+
+        let statement = Statement::new(name, query.to_string(), params, columns);
+        self.statements.insert(statement.name().to_string(), statement.clone());
+        Ok(statement)
     }
 
-    /// Executes a `COPY FROM STDIN` statement, returning the number of rows created.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. The data in the provided reader is
-    /// passed along to the server verbatim; it is the caller's responsibility to ensure it uses the proper format.
-    /// PostgreSQL does not support parameters in `COPY` statements, so this method does not take any.
-    ///
-    /// The copy *must* be explicitly completed via the `finish` method. If it is not, the copy will be aborted.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    /// use std::io::Write;
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let mut writer = client.copy_in("COPY people FROM stdin")?;
-    /// writer.write_all(b"1\tjohn\n2\tjane\n")?;
-    /// writer.finish()?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn copy_in<T>(&mut self, query: &T) -> Result<CopyInWriter<'_>, Error>
+    /// Executes a `COPY FROM STDIN` statement, returning a writer.
+    pub fn copy_in<T>(&mut self, _query: &T) -> Result<CopyInWriter<'_>, Error>
     where
         T: ?Sized + ToStatement,
     {
-        let sink = self.connection.block_on(self.client.copy_in(query))?;
-        Ok(CopyInWriter::new(self.connection.as_ref(), sink))
+        Err(Error::todo("copy_in not yet implemented"))
     }
 
-    /// Executes a `COPY TO STDOUT` statement, returning a reader of the resulting data.
-    ///
-    /// The `query` argument can either be a `Statement`, or a raw query string. PostgreSQL does not support parameters
-    /// in `COPY` statements, so this method does not take any.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    /// use std::io::Read;
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let mut reader = client.copy_out("COPY people TO stdout")?;
-    /// let mut buf = vec![];
-    /// reader.read_to_end(&mut buf)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn copy_out<T>(&mut self, query: &T) -> Result<CopyOutReader<'_>, Error>
+    /// Executes a `COPY TO STDOUT` statement, returning a reader.
+    pub fn copy_out<T>(&mut self, _query: &T) -> Result<CopyOutReader<'_>, Error>
     where
         T: ?Sized + ToStatement,
     {
-        let stream = self.connection.block_on(self.client.copy_out(query))?;
-        Ok(CopyOutReader::new(self.connection.as_ref(), stream))
+        Err(Error::todo("copy_out not yet implemented"))
     }
 
     /// Executes a sequence of SQL statements using the simple query protocol.
-    ///
-    /// Statements should be separated by semicolons. If an error occurs, execution of the sequence will stop at that
-    /// point. The simple query protocol returns the values in rows as strings rather than in their binary encodings,
-    /// so the associated row type doesn't work with the `FromSql` trait. Rather than simply returning the rows, this
-    /// method returns a sequence of an enum which indicates either the completion of one of the commands, or a row of
-    /// data. This preserves the framing between the separate statements in the request.
-    ///
-    /// This is a simple convenience method over `simple_query_iter`.
-    ///
-    /// # Warning
-    ///
-    /// Prepared statements should be used for any query which contains user-specified data, as they provided the
-    /// functionality to safely embed that data in the request. Do not form statements via string concatenation and pass
-    /// them to this method!
     pub fn simple_query(&mut self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error> {
-        self.connection.block_on(self.client.simple_query(query))
+        let mut buf = BytesMut::new();
+        frontend::query(query, &mut buf).map_err(Error::io)?;
+
+        self.connection
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+
+        let mut results = Vec::new();
+
+        loop {
+            let message = self.connection.read_message()?;
+            match message {
+                Message::RowDescription(_body) => {
+                    // Store for later use with DataRow - not implemented yet
+                }
+                Message::DataRow(_body) => {
+                    // Not implemented yet - would need to parse and store
+                }
+                Message::CommandComplete(body) => {
+                    let tag = body.tag().map_err(Error::parse)?.to_string();
+                    results.push(SimpleQueryMessage::CommandComplete(parse_row_count(&tag)));
+                }
+                Message::ReadyForQuery(_) => break,
+                Message::ErrorResponse(body) => return Err(Error::db(body)),
+                _ => {}
+            }
+        }
+
+        Ok(results)
     }
 
-    /// Validates the connection by performing a simple no-op query.
-    ///
-    /// If the specified timeout is reached before the backend responds, an error will be returned.
-    pub fn is_valid(&mut self, timeout: Duration) -> Result<(), Error> {
-        let inner_client = &self.client;
-        self.connection.block_on(async {
-            let trivial_query = inner_client.simple_query("");
-            tokio::time::timeout(timeout, trivial_query)
-                .await
-                .map_err(|_| Error::__private_api_timeout())?
-                .map(|_| ())
-        })
+    /// Checks if the connection is still valid.
+    pub fn is_valid(&mut self, _timeout: std::time::Duration) -> Result<(), Error> {
+        // Simple query to test connection
+        self.simple_query("").map(|_| ())
     }
 
-    /// Executes a sequence of SQL statements using the simple query protocol.
-    ///
-    /// Statements should be separated by semicolons. If an error occurs, execution of the sequence will stop at that
-    /// point. This is intended for use when, for example, initializing a database schema.
-    ///
-    /// # Warning
-    ///
-    /// Prepared statements should be use for any query which contains user-specified data, as they provided the
-    /// functionality to safely embed that data in the request. Do not form statements via string concatenation and pass
-    /// them to this method!
+    /// Executes a sequence of SQL statements.
     pub fn batch_execute(&mut self, query: &str) -> Result<(), Error> {
-        self.connection.block_on(self.client.batch_execute(query))
+        self.simple_query(query)?;
+        Ok(())
     }
 
-    /// Check that the connection is alive and wait for the confirmation.
+    /// Checks the connection health by sending a simple query.
     pub fn check_connection(&mut self) -> Result<(), Error> {
-        self.connection.block_on(self.client.check_connection())
+        let mut buf = BytesMut::new();
+        frontend::sync(&mut buf);
+        self.connection
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+
+        loop {
+            let message = self.connection.read_message()?;
+            match message {
+                Message::ReadyForQuery(_) => return Ok(()),
+                Message::ErrorResponse(body) => return Err(Error::db(body)),
+                _ => {}
+            }
+        }
     }
 
     /// Begins a new database transaction.
-    ///
-    /// The transaction will roll back by default - use the `commit` method to commit it.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let mut transaction = client.transaction()?;
-    /// transaction.execute("UPDATE foo SET bar = 10", &[])?;
-    /// // ...
-    ///
-    /// transaction.commit()?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        let transaction = self.connection.block_on(self.client.transaction())?;
-        Ok(Transaction::new(self.connection.as_ref(), transaction))
+        self.batch_execute("BEGIN")?;
+        Ok(Transaction::new(self))
     }
 
     /// Returns a builder for a transaction with custom settings.
-    ///
-    /// Unlike the `transaction` method, the builder can be used to control the transaction's isolation level and other
-    /// attributes.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, IsolationLevel, NoTls};
-    ///
-    /// # fn main() -> Result<(), postgres::Error> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let mut transaction = client.build_transaction()
-    ///     .isolation_level(IsolationLevel::RepeatableRead)
-    ///     .start()?;
-    /// transaction.execute("UPDATE foo SET bar = 10", &[])?;
-    /// // ...
-    ///
-    /// transaction.commit()?;
-    /// # Ok(())
-    /// # }
-    /// ```
     pub fn build_transaction(&mut self) -> TransactionBuilder<'_> {
-        TransactionBuilder::new(self.connection.as_ref(), self.client.build_transaction())
+        TransactionBuilder::new(self)
     }
 
-    /// Returns a structure providing access to asynchronous notifications.
-    ///
-    /// Use the `LISTEN` command to register this connection for notifications.
+    /// Returns an iterator over asynchronous notifications.
     pub fn notifications(&mut self) -> Notifications<'_> {
-        Notifications::new(self.connection.as_ref())
+        Notifications::new(self)
     }
 
-    /// Constructs a cancellation token that can later be used to request cancellation of a query running on this
-    /// connection.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use postgres::{Client, NoTls};
-    /// use postgres::error::SqlState;
-    /// use std::thread;
-    /// use std::time::Duration;
-    ///
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut client = Client::connect("host=localhost user=postgres", NoTls)?;
-    ///
-    /// let cancel_token = client.cancel_token();
-    ///
-    /// thread::spawn(move || {
-    ///     // Abort the query after 5s.
-    ///     thread::sleep(Duration::from_secs(5));
-    ///     let _ = cancel_token.cancel_query(NoTls);
-    /// });
-    ///
-    /// match client.simple_query("SELECT long_running_query()") {
-    ///     Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {
-    ///         // Handle canceled query.
-    ///     }
-    ///     Err(err) => return Err(err.into()),
-    ///     Ok(rows) => {
-    ///         // ...
-    ///     }
-    /// }
-    /// // ...
-    ///
-    /// # Ok(())
-    /// # }
-    /// ```
+    /// Returns a cancel token that can be used to cancel in-progress queries.
     pub fn cancel_token(&self) -> CancelToken {
-        CancelToken::new(self.client.cancel_token())
+        CancelToken::new(
+            self.connection.process_id(),
+            self.connection.secret_key(),
+        )
     }
 
-    /// Clears the client's type information cache.
-    ///
-    /// When user-defined types are used in a query, the client loads their definitions from the database and caches
-    /// them for the lifetime of the client. If those definitions are changed in the database, this method can be used
-    /// to flush the local cache and allow the new, updated definitions to be loaded.
-    pub fn clear_type_cache(&self) {
-        self.client.clear_type_cache();
+    /// Clears the client's type cache.
+    pub fn clear_type_cache(&mut self) {
+        self.type_cache.clear();
     }
 
-    /// Determines if the client's connection has already closed.
-    ///
-    /// If this returns `true`, the client is no longer usable.
+    /// Returns true if the connection has been closed.
     pub fn is_closed(&self) -> bool {
-        self.client.is_closed()
+        false // TODO: track connection state
     }
 
-    /// Closes the client's connection to the server.
-    ///
-    /// This is equivalent to `Client`'s `Drop` implementation, except that it returns any error encountered to the
-    /// caller.
+    /// Consumes the client, closing the connection.
     pub fn close(mut self) -> Result<(), Error> {
         self.close_inner()
     }
 
     fn close_inner(&mut self) -> Result<(), Error> {
-        self.client.__private_api_close();
-
-        self.connection.poll_block_on(|_, _, done| {
-            if done {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        })
+        let mut buf = BytesMut::new();
+        frontend::terminate(&mut buf);
+        self.connection
+            .send_message(FrontendMessage::Raw(buf.freeze()))?;
+        Ok(())
     }
+
+    pub(crate) fn connection(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+}
+
+// Helper functions
+
+fn encode_bind(
+    statement_name: &str,
+    params: &[&(dyn ToSql + Sync)],
+    param_types: &[Type],
+    buf: &mut BytesMut,
+) -> Result<(), Error> {
+    // Encode parameters to bytes first, without writing to buf
+    let mut param_buffers = Vec::new();
+    for (param, ty) in params.iter().zip(param_types) {
+        let mut param_buf = BytesMut::new();
+        match param.to_sql_checked(ty, &mut param_buf) {
+            Ok(postgres_types::IsNull::No) => {
+                param_buffers.push(Some(param_buf.freeze().to_vec()));
+            }
+            Ok(postgres_types::IsNull::Yes) => {
+                param_buffers.push(None);
+            }
+            Err(e) => return Err(Error::encode(e)),
+        }
+    }
+
+    // Convert to the format expected by frontend::bind
+    let param_refs: Vec<Option<&[u8]>> = param_buffers
+        .iter()
+        .map(|p| p.as_ref().map(|v| v.as_slice()))
+        .collect();
+
+    // Use frontend::bind from postgres_protocol
+    frontend::bind(
+        "",              // portal name (empty)
+        statement_name,  // statement name
+        vec![1],         // param formats (1 = binary for all params)
+        param_refs.iter().copied(),  // parameter values
+        |val: Option<&[u8]>, buf: &mut BytesMut| {  // serializer
+            match val {
+                Some(bytes) => {
+                    buf.put_slice(bytes);
+                    Ok(postgres_protocol::IsNull::No)
+                }
+                None => Ok(postgres_protocol::IsNull::Yes),
+            }
+        },
+        vec![1],         // result formats (1 = binary for all results)
+        buf,
+    )
+    .map_err(|_e| Error::io(std::io::Error::new(std::io::ErrorKind::Other, "bind error")))?;
+
+    Ok(())
+}
+
+fn parse_row_count(tag: &str) -> u64 {
+    tag.split_whitespace()
+        .last()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
 }

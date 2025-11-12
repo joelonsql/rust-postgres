@@ -1,5 +1,5 @@
 use std::str::FromStr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 use postgres_types::Type;
@@ -492,7 +492,7 @@ fn notice_callback() {
     let (notice_tx, notice_rx) = mpsc::sync_channel(64);
     let mut client = Config::from_str("host=localhost port=5433 user=postgres")
         .unwrap()
-        .notice_callback(move |n| notice_tx.send(n.to_string()).unwrap())
+        .notice_callback(Arc::new(move |n: &str| notice_tx.send(n.to_string()).unwrap()))
         .connect(NoTls)
         .unwrap();
 

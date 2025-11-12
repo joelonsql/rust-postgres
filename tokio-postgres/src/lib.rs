@@ -124,7 +124,7 @@
 
 pub use crate::cancel_token::CancelToken;
 pub use crate::client::Client;
-pub use crate::config::Config;
+pub use crate::config::{Config, ConfigExt};
 pub use crate::connection::Connection;
 pub use crate::copy_in::CopyInSink;
 pub use crate::copy_out::CopyOutStream;
@@ -201,7 +201,7 @@ where
     T: MakeTlsConnect<Socket>,
 {
     let config = config.parse::<Config>()?;
-    config.connect(tls).await
+    crate::connect::connect(tls, &config).await
 }
 
 /// An asynchronous notification.

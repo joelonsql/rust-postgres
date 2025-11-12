@@ -1,7 +1,7 @@
 use crate::client::Addr;
-use crate::keepalive::KeepaliveConfig;
+use crate::keepalive::{tcp_keepalive_from_config, KeepaliveConfig};
 use crate::{Error, Socket};
-use socket2::{SockRef, TcpKeepalive};
+use socket2::SockRef;
 use std::future::Future;
 use std::io;
 use std::time::Duration;
@@ -37,7 +37,7 @@ pub(crate) async fn connect_socket(
 
             if let Some(keepalive_config) = keepalive_config {
                 sock_ref
-                    .set_tcp_keepalive(&TcpKeepalive::from(keepalive_config))
+                    .set_tcp_keepalive(&tcp_keepalive_from_config(keepalive_config))
                     .map_err(Error::connect)?;
             }
 

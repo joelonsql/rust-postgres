@@ -58,6 +58,7 @@ parking_lot = "0.12"
 percent-encoding = "2.0"
 pin-project-lite = "0.2.11"
 phf = "0.13"
+postgres-config = { version = "0.1", path = "../postgres-config" }
 postgres-protocol = { version = "0.6.9", path = "../postgres-protocol" }
 postgres-types = { version = "0.2.10", path = "../postgres-types" }
 tokio = { version = "1.27", features = ["io-util"] }

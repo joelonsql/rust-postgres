@@ -62,6 +62,12 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<postgres_config::Error> for Error {
+    fn from(error: postgres_config::Error) -> Error {
+        Error::Config(error.to_string().into())
+    }
+}
+
 impl Error {
     pub(crate) fn db(body: ErrorResponseBody) -> Error {
         Error::Db(Box::new(DbError::from_body(body)))

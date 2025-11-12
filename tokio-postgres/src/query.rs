@@ -79,7 +79,7 @@ where
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
 
-            Ok(buf.split().freeze())
+            Ok::<_, Error>(buf.split().freeze())
         })?
     };
 
@@ -127,7 +127,7 @@ pub async fn query_portal(
     let buf = client.with_buf(|buf| {
         frontend::execute(portal.name(), max_rows, buf).map_err(Error::encode)?;
         frontend::sync(buf);
-        Ok(buf.split().freeze())
+        Ok::<_, Error>(buf.split().freeze())
     })?;
 
     let responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;

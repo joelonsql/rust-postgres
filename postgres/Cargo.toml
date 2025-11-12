@@ -43,6 +43,7 @@ with-time-0_3 = ["postgres-types/with-time-0_3"]
 bytes = "1.0"
 fallible-iterator = "0.2"
 log = "0.4"
+postgres-config = { version = "0.1", path = "../postgres-config" }
 postgres-protocol = { version = "0.6.9", path = "../postgres-protocol" }
 postgres-types = { version = "0.2.10", path = "../postgres-types" }
 whoami = "1.4.1"

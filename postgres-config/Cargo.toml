@@ -1,0 +1,17 @@
+[package]
+name = "postgres-config"
+version = "0.1.0"
+authors = ["Steven Fackler <sfackler@gmail.com>"]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "PostgreSQL connection configuration parsing"
+repository = "https://github.com/rust-postgres/rust-postgres"
+keywords = ["database", "postgres", "postgresql", "config"]
+categories = ["database"]
+rust-version = "1.81"
+
+[lib]
+test = false
+
+[dependencies]
+percent-encoding = "2.0"

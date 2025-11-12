@@ -97,14 +97,14 @@ impl Connection {
                     let password = config
                         .get_password()
                         .ok_or_else(|| Error::config("password missing".into()))?;
-                    self.send_password(password.as_bytes())?;
+                    self.send_password(password)?;
                 }
                 Message::AuthenticationMd5Password(body) => {
                     let password = config
                         .get_password()
                         .ok_or_else(|| Error::config("password missing".into()))?;
                     let output =
-                        authentication::md5_hash(user.as_bytes(), password.as_bytes(), body.salt());
+                        authentication::md5_hash(user.as_bytes(), password, body.salt());
                     self.send_password(output.as_bytes())?;
                 }
                 Message::AuthenticationSasl(body) => {
@@ -153,9 +153,9 @@ impl Connection {
         Ok(())
     }
 
-    fn authenticate_sasl(&mut self, password: &str) -> Result<(), Error> {
+    fn authenticate_sasl(&mut self, password: &[u8]) -> Result<(), Error> {
         let channel_binding = sasl::ChannelBinding::unsupported();
-        let mut scram = ScramSha256::new(password.as_bytes(), channel_binding);
+        let mut scram = ScramSha256::new(password, channel_binding);
 
         // Send initial response
         let mut buf = BytesMut::new();

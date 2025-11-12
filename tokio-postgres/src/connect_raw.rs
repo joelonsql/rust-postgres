@@ -218,7 +218,7 @@ where
 fn can_skip_channel_binding(config: &Config) -> Result<(), Error> {
     match config.channel_binding {
         config::ChannelBinding::Disable | config::ChannelBinding::Prefer => Ok(()),
-        config::ChannelBinding::Require => Err(Error::authentication(
+        config::ChannelBinding::Require | _ => Err(Error::authentication(
             "server did not use channel binding".into(),
         )),
     }

@@ -27,7 +27,7 @@ where
             "weak sslmode \"prefer\" may not be used with sslnegotiation=direct (use \"require\")"
                 .into(),
         )),
-        SslMode::Prefer | SslMode::Require => {}
+        SslMode::Prefer | SslMode::Require | _ => {}
     }
 
     if negotiation == SslNegotiation::Postgres {

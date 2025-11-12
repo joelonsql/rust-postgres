@@ -513,3 +513,9 @@ impl Error {
         Error::new(Kind::Timeout, None)
     }
 }
+
+impl From<postgres_config::Error> for Error {
+    fn from(err: postgres_config::Error) -> Error {
+        Error::config_parse(Box::new(err))
+    }
+}

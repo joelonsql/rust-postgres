@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio::time;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::tls::{NoTls, NoTlsStream};
+use tokio_postgres::ConfigExt;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{
     AsyncMessage, Client, Config, Connection, Error, IsolationLevel, SimpleQueryMessage,
